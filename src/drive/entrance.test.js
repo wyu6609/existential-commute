@@ -1,0 +1,378 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { statSync } from 'node:fs'
+import { Group, PerspectiveCamera, Vector3 } from 'three'
+import { createTrip, advance, presets } from './trip.js'
+import {
+  createEntrance,
+  createParking,
+  nextJoke,
+  nextFarewell,
+  panelPose,
+  tickDrive,
+  roadMix,
+  greeting,
+  seatedAt,
+  closeAt,
+  latchedAt,
+  startAt,
+  highwayAt,
+} from './entrance.js'
+import { jokes, farewells } from './lines.js'
+import { arrivalCamera } from './arrivalCamera.js'
+import { makeBoarding } from '../model/boarding.js'
+import { panels } from '../inspection.js'
+import { hub } from '../model/steering.js'
+import { addDriver } from '../model/driver.js'
+
+const from = { azimuth: 0.64, elevation: 0.082, zoom: 1 }
+function trip(positions = {}) {
+  return { ...createTrip(), intro: createEntrance(from, positions) }
+}
+
+test('One greeting per trip, even across pause, uneven frames and a partially open hatch', () => {
+  const drive = trip({ hatch: 0.8 })
+  const cues = []
+  const sound = {
+    say: (line, offset) => {
+      assert.equal(offset, 0)
+      cues.push(line.key)
+    },
+    step: (i) => cues.push(i),
+    depart: () => cues.push('depart'),
+    panel: (key, opened) => cues.push([key, opened]),
+  }
+  const clip = drive.intro.line
+  const captions = new Set()
+  assert.equal(panelPose(drive.intro).hatch, 0.8)
+  for (let i = 0; drive.intro; i++) {
+    const t = drive.intro.time
+    if (i % 4 === 0) {
+      drive.paused = true
+      tickDrive(drive, 1, sound)
+      assert.equal(drive.intro.time, t)
+      drive.paused = false
+    }
+    const opened = panelPose(drive.intro)
+    assert.ok(!(opened.hatch && opened.frontLeft))
+    if (t >= 4 && t <= closeAt) assert.equal(opened.frontLeft, 1)
+    if (t >= latchedAt) assert.equal(opened.frontLeft, 0)
+    if (t <= startAt) assert.equal(drive.distance, 0)
+    if (roadMix(t) > 0) assert.ok(drive.distance > 0)
+    if (greeting(drive.intro)) captions.add(greeting(drive.intro))
+    tickDrive(drive, [0.04, 0.15, 0.084][i % 3], sound)
+    assert.ok(i < 180)
+  }
+  assert.deepEqual(
+    [...captions],
+    clip.cues.map(([, text]) => text),
+  )
+  assert.equal(greeting(drive.intro), '')
+  assert.deepEqual(cues, [
+    ['hatch', false],
+    0,
+    1,
+    2,
+    3,
+    4,
+    clip.key,
+    ['frontLeft', true],
+    5,
+    6,
+    ['frontLeft', false],
+    'depart',
+  ])
+  assert.ok(drive.elapsed >= highwayAt - startAt && drive.elapsed < highwayAt - startAt + 0.15)
+  const d = drive.distance
+  tickDrive(drive, 0.02, sound)
+  assert.ok(drive.distance > d)
+})
+
+test('Muted and skipped entrances both lead to a moving car', () => {
+  for (const skip of [true, false]) {
+    const d = trip()
+    const end = highwayAt + d.intro.line.duration + 0.2
+    if (skip) d.intro = null
+    for (let t = 0; t < end; t += 0.1) tickDrive(d, 0.1, null)
+    assert.equal(d.intro, null)
+    assert.ok(d.mph > 0)
+  }
+})
+
+test('The waving hand fits portrait and landscape, then the palm reaches the handle', () => {
+  const actor = makeBoarding()
+  const d = trip()
+  const lens = new PerspectiveCamera()
+  for (const aspect of [320 / 560, 390 / 550, 1280 / 600, 844 / 250]) {
+    lens.aspect = aspect
+    for (let t = 2.04; t < 2.74; t += 0.02) {
+      d.intro.time = t
+      actor.pose(t, 0)
+      lens.fov = 40
+      arrivalCamera(lens, d, false, ...presets.chase, 7.28)
+      lens.updateProjectionMatrix()
+      lens.updateMatrixWorld()
+      const palm = actor.right.wrist.localToWorld(new Vector3(0, -0.177, 0))
+      assert.ok(palm.y > 1.56)
+      palm.project(lens)
+      assert.ok(Math.abs(palm.x) < 0.95 && Math.abs(palm.y) < 0.97)
+    }
+  }
+  actor.pose(3.24, 0)
+  const center = actor.right.wrist.localToWorld(new Vector3(0, -0.08, 0))
+  assert.ok(center.distanceTo(new Vector3(0.046, 1.048, 0.916)) < 0.015)
+})
+
+test('Drive and Park stay outside and pan continuously between the doorway and highway', () => {
+  for (const parking of [false, true]) {
+    for (const aspect of [390 / 844, 390 / 550, 1280 / 600, 844 / 250]) {
+      for (const rack of [false, true]) {
+        const d = trip()
+        d.intro.parking = parking
+        const lens = new PerspectiveCamera(40, aspect)
+        // Sample each direction at 60 fps, crossing both changes of driver rig
+        // and the transition to the normal chase lens.
+        for (let i = 0; i <= Math.round((highwayAt - 2.8) * 60); i++) {
+          const t = (d.intro.time = parking ? highwayAt - i / 60 : 2.8 + i / 60)
+          const position = lens.position.clone()
+          const rotation = lens.quaternion.clone()
+          const fov = lens.fov
+          lens.fov = 40
+          arrivalCamera(lens, d, rack, ...presets.chase, 7.28)
+          // The open door reaches 1.8 m out from the car's centre line.
+          if (t <= startAt) assert.ok(lens.position.z > 2, 'left the doorway view at ' + t)
+          else assert.ok(lens.position.length() > 3.5, 'entered the vehicle at ' + t)
+          if (!i) continue
+          assert.ok(position.distanceTo(lens.position) < position.length() * 0.035, 'jump at ' + t)
+          assert.ok(rotation.angleTo(lens.quaternion) < 0.025, 'cut at ' + t)
+          assert.ok(Math.abs(fov - lens.fov) < 0.5, 'lens jump at ' + t)
+        }
+      }
+    }
+  }
+})
+
+for (const [scene, lines, pick] of [
+  ['Drive', jokes, nextJoke],
+  ['Park', farewells, nextFarewell],
+]) {
+  test(scene + ' has timed captions and a lip track with no consecutive repeats', () => {
+    let last
+    const seen = new Set()
+    for (let i = 0; i < lines.length * 3; i++) {
+      const line = pick()
+      assert.notEqual(line, last)
+      last = line
+      seen.add(line.key)
+      assert.equal(line.cues[0][0], 0)
+      let previous = -1
+      for (const [at, text] of line.cues) {
+        assert.ok(text && at > previous && at < line.duration)
+        previous = at
+      }
+      assert.ok(Math.abs(line.mouth.length / 25 - line.duration) < 0.041)
+    }
+    assert.equal(seen.size, lines.length)
+  })
+}
+
+test('Park cycles through 20 distinct voiced monologues before repeating', () => {
+  assert.equal(farewells.length, 20)
+  const draw = () => new Set(Array.from({ length: 20 }, () => nextFarewell().key))
+  const keys = new Set(farewells.map((line) => line.key))
+  assert.equal(keys.size, 20)
+  assert.deepEqual(draw(), keys)
+  assert.deepEqual(draw(), keys)
+  for (const line of farewells) {
+    assert.ok(line.cues.length >= 8 && line.duration > 25)
+    const file = new URL(`../../public/audio/${line.key}.mp3`, import.meta.url)
+    assert.ok(statSync(file).size > 0, line.key)
+    const at = (time) => greeting({ parking: true, line, speech: { time } })
+    for (const [start, text] of line.cues) assert.equal(at(start), text)
+    assert.equal(at(line.duration), line.cues.at(-1)[1])
+    assert.equal(at(line.duration + 0.3), '')
+  }
+})
+
+test('Park follows the voice clock after dropped frames and freezes during a pause', () => {
+  const d = trip()
+  d.intro = createParking(d, from, {})
+  const line = d.intro.line
+  let elapsed = 0
+  const sound = { step() {}, panel() {}, say() {}, speechTime: () => elapsed }
+  while (!d.intro.speech) tickDrive(d, 0.05, sound)
+  elapsed = line.cues[5][0] + 0.04
+  tickDrive(d, 0.016, sound)
+  assert.equal(greeting(d.intro), line.cues[5][1])
+  assert.equal(d.intro.speech.index, 5)
+  assert.ok(Math.abs(d.intro.speech.beat - 0.04) < 1e-6)
+  d.paused = true
+  elapsed = line.duration - 0.02
+  tickDrive(d, 0.016, sound)
+  assert.equal(greeting(d.intro), line.cues[5][1])
+  d.paused = false
+  tickDrive(d, 0.016, sound)
+  assert.equal(greeting(d.intro), line.cues.at(-1)[1])
+})
+
+test('Park after a long drive fades to the grid, stops, opens the door and ends on the last line', () => {
+  const d = createTrip()
+  for (let i = 0; i < 1600; i++) advance(d, 0.05)
+  const intro = (d.intro = createParking(d, from, { hatch: 0.8 }))
+  const goodbye = intro.line
+  const captions = new Set()
+  const cues = []
+  d.audio = { silenceRoad: () => cues.push('silence') }
+  const sound = {
+    say: (line, offset) => {
+      assert.equal(offset, 0)
+      cues.push(line.key)
+    },
+    step: () => {},
+    panel: (key, open) => {
+      assert.equal(d.speed, 0)
+      assert.equal(key, 'frontLeft')
+      cues.push(open ? 'open' : 'close')
+    },
+  }
+  const camera = new PerspectiveCamera(42, 1.6)
+  let road = 1
+  let wasFading = false,
+    toldStory = false
+  for (let i = 0; !intro.finished; i++) {
+    assert.ok(i < (goodbye.duration + 14) / 0.08)
+    const previous = d.distance
+    const time = intro.time
+    if (i % 5 === 0) {
+      d.paused = true
+      tickDrive(d, 0.1, sound)
+      assert.equal(intro.time, time)
+      assert.equal(d.distance, previous)
+      d.paused = false
+    }
+    tickDrive(d, [0.043, 0.15, 0.06][i % 3], sound)
+    assert.ok(d.distance >= previous)
+    const mix = roadMix(intro.time, true)
+    assert.ok(mix <= road)
+    wasFading ||= mix > 0 && mix < 1
+    road = mix
+    if (panelPose(intro).frontLeft) assert.equal(road, 0)
+    if (greeting(intro)) {
+      captions.add(greeting(intro))
+      assert.equal(panelPose(intro).frontLeft, 0)
+      toldStory = true
+    }
+    camera.fov = 42
+    arrivalCamera(camera, d, false, ...presets.chase, 7.28)
+    assert.ok(camera.position.length() < 24)
+  }
+  assert.ok(wasFading && toldStory)
+  assert.deepEqual(
+    [...captions],
+    goodbye.cues.map(([, text]) => text),
+  )
+  assert.equal(panelPose(intro).hatch, 0.8)
+  tickDrive(d, 0.15, sound)
+  assert.deepEqual(cues, ['silence', 'open', 'close', goodbye.key])
+  assert.equal(d.mph, 0)
+})
+
+test('The driver relaxes both arms after the punchline and walks off without a wave', () => {
+  const actor = makeBoarding()
+  const line = farewells[0]
+  const speech = {
+    time: line.duration,
+    duration: line.duration,
+    split: line.cues.at(-1)[0],
+    index: line.cues.length - 1,
+    beat: line.duration - line.cues.at(-1)[0],
+    mouth: 0,
+  }
+  const palm = new Vector3()
+  for (let i = 0; i <= 120; i++) {
+    actor.pose(2.16 - i / 60, 0, i === 0 ? speech : null, true)
+    for (const arm of [actor.left, actor.right]) {
+      arm.wrist.getWorldPosition(palm)
+      assert.ok(palm.y < 1.06, 'arm raised after the last line')
+    }
+  }
+  assert.ok(actor.root.position.x > 3)
+})
+
+function inDoorFrame(point, open) {
+  const pivot = new Vector3(...panels.frontLeft.pivot)
+  return point
+    .sub(pivot)
+    .applyAxisAngle(new Vector3(0, 1, 0), -open * panels.frontLeft.angle)
+    .add(pivot)
+}
+
+test('The outside grip hands off to the window edge on entry and pushes it shut on exit', () => {
+  const actor = makeBoarding()
+  const handle = new Vector3(0.046, 1.048, 0.916)
+  const edge = new Vector3(0.237, 1.211, 0.83)
+  for (const parking of [false, true]) {
+    for (let i = 0; i <= 74; i++) {
+      const time = 3.24 + i / 100
+      const open = panelPose({ time, parking }).frontLeft
+      actor.pose(time, open, null, parking)
+      const guide = parking || time >= 3.545
+      const hand = guide ? actor.left : actor.right
+      const palm = hand.wrist.localToWorld(new Vector3(0, -0.08, 0))
+      const error = inDoorFrame(palm, open).distanceTo(guide ? edge : handle)
+      assert.ok(error < (guide ? 0.04 : 0.018), 'missed door by ' + error + ' at ' + time)
+    }
+  }
+})
+
+test('The exterior view frames the seated driver and the moving grip until the wheel is regripped', () => {
+  const body = new Group()
+  const wheel = new Group()
+  wheel.name = 'steering-wheel'
+  wheel.position.copy(hub)
+  body.add(wheel)
+  const update = addDriver(body)
+  const d = trip()
+  const lens = new PerspectiveCamera()
+  const left = body.getObjectByName('left-grip')
+  const right = body.getObjectByName('right-grip')
+  const head = body.getObjectByName('driver-head')
+  for (const parking of [false, true]) {
+    d.intro.parking = parking
+    for (let i = 0; i <= 200; i++) {
+      const time = (d.intro.time = seatedAt + (parking ? 200 - i : i) / 100)
+      update(d, false, false)
+      const grip = left.getWorldPosition(new Vector3())
+      const open = panelPose(d.intro).frontLeft
+      assert.ok(Math.abs(right.getWorldPosition(new Vector3()).distanceTo(hub) - 0.174) < 1e-6)
+      if (i === 0 || i === 200) assert.ok(Math.abs(grip.distanceTo(hub) - 0.174) < 1e-6)
+      if (parking && Math.abs(time - latchedAt - 0.18) < 0.001) {
+        assert.equal(open, 0)
+        assert.ok(grip.distanceTo(new Vector3(-0.462, 0.949, 0.67)) < 0.015)
+      }
+      if (time >= closeAt && time <= latchedAt) {
+        const contact = inDoorFrame(grip.clone(), open)
+        assert.ok(contact.distanceTo(new Vector3(-0.565, 0.928, 0.675)) < 0.008)
+      }
+      if (time >= startAt) continue
+      const face = head.localToWorld(new Vector3(-0.085, 0.093, 0))
+      for (const aspect of [390 / 844, 390 / 550, 1280 / 600, 844 / 250]) {
+        lens.aspect = aspect
+        arrivalCamera(lens, d, false, ...presets.chase, 7.28)
+        lens.updateProjectionMatrix()
+        lens.updateMatrixWorld()
+        const p = grip.clone().project(lens)
+        assert.ok(
+          Math.abs(p.x) < 0.9 && Math.abs(p.y) < 0.9 && Math.abs(p.z) < 1,
+          'grip out of frame at ' + time + ' ' + p.toArray(),
+        )
+        // A centred face can still be hidden by the B-pillar. Check the
+        // sightline at the plane of the driver's side window as well.
+        const sight = face.clone().lerp(lens.position, (0.79 - face.z) / (lens.position.z - face.z))
+        assert.ok(sight.x > -0.4 && sight.x < 0.145 && sight.y < 1.53, 'pillar at ' + time)
+        const portrait = face.clone().project(lens)
+        assert.ok(Math.abs(portrait.x) < 0.65 && Math.abs(portrait.y) < 0.65)
+      }
+    }
+  }
+})
